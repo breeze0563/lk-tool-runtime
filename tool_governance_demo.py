@@ -1,17 +1,6 @@
-"""第二章实战作业：为治理框架增加“转账”工具（练习版，不含答案）。
+"""第二章实战：通过治理框架执行模拟转账。
 
-这是 `tool_governance_demo.py` 的填空题版本：治理框架本身（Pydantic 校验 →
-权限状态机 → 一次性审批 → 超时恢复 → 结果脱敏 → 审计追踪）已经完整可运行，
-你要做的是把 `transfer` 工具接进去，让这整条链路真正跑一遍。
-
-搜索 `TODO(任务` 可以定位全部待补位置：
-
-    任务 1  新建 ACCOUNTS 模拟账户数据
-    任务 2  定义 TransferArgs 参数模型
-    任务 3  实现 transfer_precheck 业务预检
-    任务 4  实现 transfer_handler 转账处理
-    任务 5  在 build_tools() 里注册 transfer 工具
-    任务 6  在 _redact 里追加账号脱敏
+离线示例展示转账如何申请一次性审批、执行扣款和入账，并输出脱敏后的审计记录。
 
 验收命令：
 
@@ -34,7 +23,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -111,14 +100,10 @@ class RunShellArgs(StrictArgs):
     command: str = Field(min_length=1, max_length=200)
 
 
-# ===== TODO(任务 2)：定义转账参数模型 =====
-# 新建 TransferArgs 类，继承 StrictArgs，三个字段：
-#   from_account: str   正则约束 ^ACC-[A-Z]-[0-9]{6}$
-#   to_account:   str   正则约束同上
-#   amount:       float gt=0 且 le=100_000
-# 参考上面的 CreateRefundArgs 怎么写 Field 约束。
 class TransferArgs(StrictArgs):
-    """TODO(任务 2)：补全 from_account / to_account / amount 三个字段。"""
+    from_account: str = Field(pattern=r"^ACC-[A-Z]-[0-9]{6}$")
+    to_account: str = Field(pattern=r"^ACC-[A-Z]-[0-9]{6}$")
+    amount: float = Field(gt=0, le=100_000)
 
 
 ArgsModel = GetOrderArgs | CreateRefundArgs | RunShellArgs | TransferArgs
@@ -136,6 +121,7 @@ class ToolDefinition:
     handler: Handler
     canonical_target: CanonicalTarget
     precheck: Precheck | None = None
+    audit_result_fields: tuple[str, ...] = ()
 
     def to_model_tool(self) -> dict[str, Any]:
         """只投影模型需要的描述和 JSON Schema，不暴露 handler 与治理策略。"""
@@ -212,6 +198,7 @@ class AuditRecord:
     code: str
     argument_keys: tuple[str, ...]
     latency_ms: int | None = None
+    masked_result: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -334,10 +321,7 @@ def _redact(value: Any) -> Any:
         return [_redact(item) for item in value]
     if isinstance(value, str):
         value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "***@***", value)
-        # ===== TODO(任务 6)：在这里追加账号脱敏 =====
-        # 把 ACC-A-123456 变成 ACC-A-****3456（保留字符前缀与末 4 位）。
-        # 提示：re.sub 的替换既可以是字符串，也可以是函数，两种都行。
-        return value
+        return re.sub(r"(ACC-[A-Z]-)[0-9]{2}([0-9]{4})(?![0-9])", r"\1****\2", value)
     return value
 
 
@@ -592,6 +576,12 @@ class ToolRuntime:
                 code="OK",
                 argument_keys=tuple(sorted(call.arguments)),
                 latency_ms=latency_ms,
+                # 只从脱敏后的结果中提取工具明确允许审计的字段。
+                masked_result={
+                    key: safe_content[key]
+                    for key in tool.audit_result_fields
+                    if key in safe_content
+                },
             )
         )
         return ToolResult(
@@ -691,15 +681,14 @@ ORDERS = {
         "customer_email": "alice@example.com",
     }
 }
-# ===== TODO(任务 1)：新增模拟账户数据 =====
-# 在 ORDERS 后面新建 ACCOUNTS：Key 为 (tenant_id, account_id)，Value 为余额（float）。
-# 预设数据（来自作业任务 1）：
-#   ("tenant_a", "ACC-A-123456"): 100_000.0
-#   ("tenant_a", "ACC-A-654321"): 5_000.0
-#   ("tenant_a", "ACC-A-888888"): 20_000.0
-#   ("tenant_b", "ACC-B-111111"): 50_000.0
-# 注意：ACCOUNTS 是模块级可变状态，测试会按用例快照还原，所以必须写成可变的 dict。
-ACCOUNTS: dict[tuple[str, str], float] = {}
+
+ACCOUNTS: dict[tuple[str, str], float] = {
+    ("tenant_a", "ACC-A-123456"): 100_000.0,
+    ("tenant_a", "ACC-A-654321"): 5_000.0,
+    ("tenant_a", "ACC-A-888888"): 20_000.0,
+    ("tenant_b", "ACC-B-111111"): 50_000.0,
+}
+
 SIDE_EFFECTS = {"refund_executions": 0, "shell_executions": 0}
 
 
@@ -730,19 +719,14 @@ async def refund_precheck(raw_arguments: ArgsModel, context: ExecutionContext) -
         raise PolicyDenied("BUSINESS_RULE_DENIED", "退款金额超过可退金额")
 
 
-# ===== TODO(任务 3)：实现业务预检 =====
-# 异步函数 transfer_precheck(args, context)：只做判断，不改余额，
-# 按下面的顺序检查，不满足就 raise PolicyDenied（参考上面的 refund_precheck）：
-#   1. 金额落进教学拦截区间 50000 < amount <= 80000 → PolicyDenied("EXCEED_LIMIT", ...)
-#      这是教学专用规则，不是真实单笔限额：amount > 80000 的调用必须能过预检，
-#      留给任务 4 的超时分支使用。
-#   2. 从 ACCOUNTS 查 (context.tenant_id, from_account) 的余额，小于 amount
-#      → PolicyDenied("INSUFFICIENT_BALANCE", ...)
-async def transfer_precheck(
-    raw_arguments: ArgsModel,
-    context: ExecutionContext
-) -> None:
-    raise NotImplementedError("TODO(任务 3)：请实现 transfer_precheck")
+async def transfer_precheck(args: ArgsModel, context: ExecutionContext) -> None:
+    assert isinstance(args, TransferArgs)
+    # 教学规则只拦截这个区间，超过 80,000 的转账留给超时演示。
+    if 50_000 < args.amount <= 80_000:
+        raise PolicyDenied("EXCEED_LIMIT", "转账金额命中限额区间")
+    balance = ACCOUNTS.get((context.tenant_id, args.from_account), 0.0)
+    if balance < args.amount:
+        raise PolicyDenied("INSUFFICIENT_BALANCE", "转出账户余额不足")
 
 
 async def create_refund_handler(
@@ -763,20 +747,30 @@ async def create_refund_handler(
     }
 
 
-# ===== TODO(任务 4)：实现转账处理函数 =====
-# 异步函数 transfer_handler(tool_call_id, args, context)（参考上面的 create_refund_handler）：
-#   1. 超时模拟：amount > 80000 时先 await asyncio.sleep(3.0)，并且这一句必须在扣款之前，
-#      让框架的 asyncio.timeout 先掐断执行。
-#   2. 转入账户不存在 → raise PolicyDenied("ACCOUNT_NOT_FOUND", "转入账户不存在")，
-#      即 (context.tenant_id, to_account) 不在 ACCOUNTS 里就报错。
-#   3. 改余额：转出账户扣 amount，转入账户加 amount。
-#   4. 返回 dict：txn_id（tool_call_id 后 6 位）、from、to、amount、status="accepted"。
 async def transfer_handler(
     tool_call_id: str,
-    raw_arguments: ArgsModel,
+    args: ArgsModel,
     context: ExecutionContext,
 ) -> Mapping[str, Any]:
-    raise NotImplementedError("TODO(任务 4)：请实现 transfer_handler")
+    assert isinstance(args, TransferArgs)
+    if args.amount > 80_000:
+        # 模拟慢调用，让运行时在扣款前取消这次转账。
+        await asyncio.sleep(3.0)
+
+    from_key = (context.tenant_id, args.from_account)
+    to_key = (context.tenant_id, args.to_account)
+    if to_key not in ACCOUNTS:
+        raise PolicyDenied("ACCOUNT_NOT_FOUND", "转入账户不存在")
+
+    ACCOUNTS[from_key] -= args.amount
+    ACCOUNTS[to_key] += args.amount
+    return {
+        "txn_id": tool_call_id[-6:],
+        "from": args.from_account,
+        "to": args.to_account,
+        "amount": args.amount,
+        "status": "accepted",
+    }
 
 
 async def simulated_shell_handler(
@@ -792,6 +786,11 @@ async def simulated_shell_handler(
         "command": arguments.command,
         "stdout": "教学模拟：没有创建真实子进程",
     }
+
+
+def transfer_target(args: ArgsModel) -> str:
+    assert isinstance(args, TransferArgs)
+    return f"{args.from_account}:{args.to_account}:{args.amount}"
 
 
 def build_tools() -> list[ToolDefinition]:
@@ -846,15 +845,24 @@ def build_tools() -> list[ToolDefinition]:
             handler=simulated_shell_handler,
             canonical_target=lambda args: str(getattr(args, "command")),
         ),
-        # ===== TODO(任务 5)：在这里注册 transfer 工具 =====
-        # 在 return 列表末尾追加一个 ToolDefinition，参考上面的 create_refund：
-        #   name="transfer"，description 自拟
-        #   parameters_model=TransferArgs
-        #   handler=transfer_handler，precheck=transfer_precheck
-        #   canonical_target 要能区分不同参数组合（审批摘要用它做参数绑定）
-        #   policy 参考同类写操作工具：Effect.WRITE、应当需要人工审批、
-        #   permission 用 "transfer:execute"、非幂等、max_retries=0；
-        #   timeout_seconds 必须小于任务 4 里超时演示的 3 秒。
+        ToolDefinition(
+            name="transfer",
+            description="在当前租户的两个模拟账户之间转账，需要一次性审批",
+            parameters_model=TransferArgs,
+            policy=ToolPolicy(
+                effect=Effect.WRITE,
+                risk=Risk.HIGH,
+                permission="transfer:execute",
+                requires_approval=True,
+                timeout_seconds=2.0,
+                max_retries=0,
+                idempotent=False,
+            ),
+            handler=transfer_handler,
+            precheck=transfer_precheck,
+            canonical_target=transfer_target,
+            audit_result_fields=("from", "to"),
+        ),
     ]
 
 
@@ -935,6 +943,32 @@ async def run_offline_demo() -> None:
         ),
     ])
 
+    transfer_context = base_context(
+        permissions=frozenset({"transfer:execute"}),
+        allowed_tools=frozenset({"transfer"}),
+    )
+    transfer_arguments = {
+        "from_account": "ACC-A-123456",
+        "to_account": "ACC-A-654321",
+        "amount": 1_200.0,
+    }
+    pending = await runtime.invoke(
+        ToolCall("call_tr_000001", "transfer", transfer_arguments),
+        transfer_context,
+    )
+    results.append(pending)
+    if pending.action is DecisionAction.CONFIRM:
+        # 离线模拟人工确认，只批准刚才提交的参数。
+        approvals.approve(
+            "approval_transfer", transfer_context, "transfer", transfer_arguments
+        )
+        results.append(
+            await runtime.invoke(
+                ToolCall("call_tr_000002", "transfer", transfer_arguments),
+                replace(transfer_context, approval_id="approval_transfer"),
+            )
+        )
+
     for result in results:
         print(
             json.dumps(
@@ -948,6 +982,9 @@ async def run_offline_demo() -> None:
                 }, ensure_ascii=False, default=str
             )
         )
+    for record in audit.records:
+        if record.tool_name == "transfer":
+            print(json.dumps({"audit": asdict(record)}, ensure_ascii=False))
     print(
         json.dumps(
             {"side_effects": SIDE_EFFECTS, "audit_records": len(audit.records)},
